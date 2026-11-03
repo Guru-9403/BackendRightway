@@ -11,7 +11,6 @@ const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const xlsx = require("xlsx");
-const nodemailer = require("nodemailer");
 const { z } = require("zod");
 
 const app = express();
@@ -316,152 +315,76 @@ function clearAuthCookies(res) {
 }
 
 /* =========================================================
-   EMAIL SERVICE: Nodemailer SMTP (Primary)
-   (Resend API functions commented out as requested)
+   EMAIL SERVICE: Brevo Transactional Email API (Primary / Cloud)
+   Note: Render blocks outbound SMTP ports (25, 465, 587).
+   Brevo uses HTTPS (port 443) which works reliably on Render.
    ========================================================= */
 
-/*
-// [Resend functions commented out - switching to Nodemailer]
-let resendClient = null;
+const SibApiV3Sdk = require("@getbrevo/brevo");
 
-function getResendClient() {
-  if (resendClient) return resendClient;
-  // If not currently in memory, ensure latest .env values are reloaded
-  if (!process.env.RESEND_API_KEY) {
-    try {
-      require("dotenv").config({ override: true });
-    } catch {}
+let brevoApiInstance = null;
+
+function parseSender(raw) {
+  if (!raw) return { name: "Rightway Skill Builder", email: "no-reply@rightwayinstitute.com" };
+  const match = raw.match(/^(.*?)\s*<(.+?)>$/);
+  if (match) {
+    return { name: match[1].replace(/["']/g, "").trim() || "Rightway Skill Builder", email: match[2].trim() };
   }
-  const apiKey = (process.env.RESEND_API_KEY || "").trim();
+  return { name: "Rightway Skill Builder", email: raw.trim() };
+}
+
+function getBrevoClient() {
+  if (brevoApiInstance) return brevoApiInstance;
+  const apiKey = (process.env.BREVO_API_KEY || "").trim();
   if (!apiKey) return null;
 
   try {
-    const { Resend } = require("resend");
-    resendClient = new Resend(apiKey);
-    return resendClient;
+    brevoApiInstance = new SibApiV3Sdk.TransactionalEmailsApi();
+    brevoApiInstance.setApiKey(SibApiV3Sdk.TransactionalEmailsApiApiKeys.apiKey, apiKey);
+    return brevoApiInstance;
   } catch (err) {
-    console.error("[Resend] Client initialization error:", err.message);
+    console.error("[Brevo] Client initialization error:", err.message);
     return null;
   }
 }
 
-const startupResendKey = (process.env.RESEND_API_KEY || "").trim();
-if (startupResendKey) {
-  console.log(`[Resend] API key configured. (Currently disabled in favor of Nodemailer)`);
-}
-*/
-
-let smtpTransporter = null;
-
-function getSmtpTransporter() {
-  if (smtpTransporter) return smtpTransporter;
-
-  const user = process.env.GMAIL_USER || process.env.SMTP_USER;
-  const pass = process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS;
-
-  if (!user || !pass) return null;
-
-  try {
-    smtpTransporter = nodemailer.createTransport({
-      host: "smtp.gmail.com",
-      port: 465,
-      secure: true,
-      auth: {
-        user: user.trim(),
-        // Gmail App Passwords can be 16 characters with spaces; strip all whitespace
-        pass: pass.replace(/\s+/g, ""),
-      },
-      connectionTimeout: 6000,
-      greetingTimeout: 6000,
-      socketTimeout: 6000,
-    });
-  } catch (err) {
-    console.error("[Nodemailer] Transporter initialization error:", err.message);
-    smtpTransporter = null;
-  }
-
-  return smtpTransporter;
+const startupBrevoKey = (process.env.BREVO_API_KEY || "").trim();
+if (startupBrevoKey) {
+  console.log(`[Email Service] Brevo API key configured (Primary).`);
 }
 
-// Verify Gmail SMTP on startup
-const startupGmailUser = process.env.GMAIL_USER || process.env.SMTP_USER;
-const startupGmailPass = process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS;
-if (startupGmailUser && startupGmailPass) {
-  const initialTransporter = getSmtpTransporter();
-  if (initialTransporter) {
-    initialTransporter.verify((error) => {
-      if (error) {
-        console.warn(`[Nodemailer] Gmail verification check failed: ${error.message}`);
-      } else {
-        console.log(`[Nodemailer] SMTP transporter verified & ready to send via ${startupGmailUser}`);
-      }
-    });
-  }
-} else {
-  console.log(`[Email Service] Nodemailer SMTP not configured (GMAIL_USER or GMAIL_APP_PASSWORD missing).`);
-}
-
-// Unified sendMail utility - sends directly via Nodemailer SMTP with automatic port 587 fallback
+// Unified sendMail utility — uses Brevo HTTPS API (port 443, works on Render)
 async function sendMail({ to, subject, html, text }) {
   const plainText = text || (html ? html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() : "");
   const cleanTo = Array.isArray(to) ? to.map((t) => String(t).trim().toLowerCase()) : [String(to).trim().toLowerCase()];
 
-  // Send via Nodemailer SMTP (Gmail)
-  const user = process.env.GMAIL_USER || process.env.SMTP_USER;
-  const pass = process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS;
-  const transporter = getSmtpTransporter();
+  const brevoApiKey = (process.env.BREVO_API_KEY || "").trim();
+  if (brevoApiKey) {
+    const brevo = getBrevoClient();
+    if (brevo) {
+      try {
+        const senderObj = parseSender(process.env.BREVO_SENDER_EMAIL);
+        const sendSmtpEmail = new SibApiV3Sdk.SendSmtpEmail();
+        sendSmtpEmail.sender = senderObj;
+        sendSmtpEmail.to = cleanTo.map((email) => ({ email }));
+        sendSmtpEmail.subject = subject;
+        sendSmtpEmail.htmlContent = html || `<p>${plainText}</p>`;
+        sendSmtpEmail.textContent = plainText;
 
-  if (!transporter || !user || !pass) {
-    console.warn(`[Nodemailer] SMTP not configured. Email to ${cleanTo.join(", ")} not sent.`);
-    return {
-      success: false,
-      error: "Nodemailer SMTP not configured. Please ensure GMAIL_USER and GMAIL_APP_PASSWORD are set.",
-    };
-  }
-
-  const fromAddress = process.env.SMTP_FROM || `"Rightway Skill Builder" <${user}>`;
-
-  // 1. Try Port 465 (SSL)
-  try {
-    const info = await transporter.sendMail({
-      from: fromAddress,
-      to: cleanTo.length === 1 ? cleanTo[0] : cleanTo,
-      subject,
-      html,
-      text: plainText,
-    });
-    console.log(`[Nodemailer] Email delivered successfully to ${cleanTo.join(", ")} (Message ID: ${info.messageId})`);
-    return { success: true, messageId: info.messageId, provider: "nodemailer" };
-  } catch (err) {
-    console.warn(`[Nodemailer Port 465 failed] ${err.message}. Retrying via Port 587 (STARTTLS)...`);
-    // 2. Try Port 587 (STARTTLS fallback)
-    try {
-      const fallbackTransporter = nodemailer.createTransport({
-        host: "smtp.gmail.com",
-        port: 587,
-        secure: false,
-        auth: {
-          user: user.trim(),
-          pass: pass.replace(/\s+/g, ""),
-        },
-        connectionTimeout: 6000,
-        greetingTimeout: 6000,
-        socketTimeout: 6000,
-      });
-      const info = await fallbackTransporter.sendMail({
-        from: fromAddress,
-        to: cleanTo.length === 1 ? cleanTo[0] : cleanTo,
-        subject,
-        html,
-        text: plainText,
-      });
-      console.log(`[Nodemailer Port 587] Email delivered successfully to ${cleanTo.join(", ")} (Message ID: ${info.messageId})`);
-      return { success: true, messageId: info.messageId, provider: "nodemailer-587" };
-    } catch (err587) {
-      console.error(`[Nodemailer Error] All SMTP attempts failed for ${cleanTo.join(", ")}:`, err587.message);
-      return { success: false, error: err587.message };
+        const response = await brevo.sendTransacEmail(sendSmtpEmail);
+        const messageId = response?.body?.messageId || response?.messageId;
+        console.log(`[Brevo] Email delivered successfully to ${cleanTo.join(", ")} (ID: ${messageId})`);
+        return { success: true, messageId, provider: "brevo" };
+      } catch (err) {
+        console.error(`[Brevo] Email delivery failed for ${cleanTo.join(", ")}:`, err.message);
+        return { success: false, error: err.message };
+      }
     }
   }
+
+  const errMsg = "No email provider configured. Please set BREVO_API_KEY and BREVO_SENDER_EMAIL in your environment variables.";
+  console.warn(`[Email Service] ${errMsg}`);
+  return { success: false, error: errMsg };
 }
 
 // Backward compatibility aliases
@@ -533,7 +456,7 @@ async function generateAndSendOtp(user, reason = "verification") {
   } catch (emailErr) {
     emailDelivered = false;
     emailNotice = emailErr.message || "Email delivery failed.";
-    console.error(`[Nodemailer Error] Could not deliver OTP email to ${user.email}:`, emailErr.message);
+    console.error(`[Brevo Error] Could not deliver OTP email to ${user.email}:`, emailErr.message);
   }
 
   return { otp, emailDelivered, emailNotice };
@@ -716,7 +639,7 @@ app.get("/api/healthz", (req, res) =>
   res.json({
     status: "ok",
     database: isDbConnected ? "connected" : "disconnected",
-    emailConfigured: Boolean((process.env.GMAIL_USER || process.env.SMTP_USER) && (process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS)),
+    emailConfigured: Boolean(process.env.BREVO_API_KEY && process.env.BREVO_SENDER_EMAIL),
   })
 );
 
@@ -1151,164 +1074,164 @@ app.post(
   ["/api/auth/login", "/api/login", "/auth/login", "/login"],
   loginRateLimiter,
   async (req, res) => {
-  try {
-    const parseResult = loginSchema.safeParse(req.body);
-    if (!parseResult.success) {
-      const errMsg = parseResult.error.errors[0]?.message || "Invalid login data.";
-      return res.status(400).json({ message: errMsg });
-    }
-
-    const { email, password } = req.body;
-    const cleanEmail = email.toLowerCase().trim();
-
-    // Select password and lockout fields
-    const user = await User.findOne({ email: cleanEmail }).select("+password +lockUntil +loginAttempts +refreshTokenHash +otpHash");
-    if (!user || !user.password) {
-      recordAuditLog({
-        userEmail: cleanEmail,
-        action: "login_fail",
-        ip: req.ip,
-        userAgent: req.headers["user-agent"],
-        details: { reason: "User not found or no password set" },
-      });
-      return res.status(401).json({ message: "Invalid email or password." });
-    }
-
-    if (user.deletedAt) {
-      recordAuditLog({
-        userId: user._id,
-        userEmail: cleanEmail,
-        userName: user.name,
-        action: "login_fail",
-        ip: req.ip,
-        userAgent: req.headers["user-agent"],
-        details: { reason: "Account is deleted" },
-      });
-      return res.status(403).json({ message: "This account has been deleted. Please contact support." });
-    }
-
-    if (user.isBlocked) {
-      recordAuditLog({
-        userId: user._id,
-        userEmail: cleanEmail,
-        userName: user.name,
-        action: "login_fail",
-        ip: req.ip,
-        userAgent: req.headers["user-agent"],
-        details: { reason: "Account is suspended/blocked" },
-      });
-      return res.status(403).json({ message: "This account has been suspended/blocked. Please contact support." });
-    }
-
-    // Check account lockout
-    if (user.lockUntil && user.lockUntil > new Date()) {
-      const minutesLeft = Math.ceil((user.lockUntil.getTime() - Date.now()) / 60000);
-      recordAuditLog({
-        userId: user._id,
-        userEmail: cleanEmail,
-        userName: user.name,
-        action: "login_fail",
-        ip: req.ip,
-        userAgent: req.headers["user-agent"],
-        details: { reason: "Account temporarily locked", minutesLeft },
-      });
-      return res.status(403).json({
-        message: `Account is temporarily locked due to multiple failed login attempts. Please try again in ${minutesLeft} minute(s).`,
-      });
-    }
-
-    const match = await bcrypt.compare(password, user.password);
-    if (!match) {
-      user.loginAttempts = (user.loginAttempts || 0) + 1;
-      if (user.loginAttempts >= 5) {
-        user.lockUntil = new Date(Date.now() + 15 * 60 * 1000); // 15 min lockout
+    try {
+      const parseResult = loginSchema.safeParse(req.body);
+      if (!parseResult.success) {
+        const errMsg = parseResult.error.errors[0]?.message || "Invalid login data.";
+        return res.status(400).json({ message: errMsg });
       }
+
+      const { email, password } = req.body;
+      const cleanEmail = email.toLowerCase().trim();
+
+      // Select password and lockout fields
+      const user = await User.findOne({ email: cleanEmail }).select("+password +lockUntil +loginAttempts +refreshTokenHash +otpHash");
+      if (!user || !user.password) {
+        recordAuditLog({
+          userEmail: cleanEmail,
+          action: "login_fail",
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+          details: { reason: "User not found or no password set" },
+        });
+        return res.status(401).json({ message: "Invalid email or password." });
+      }
+
+      if (user.deletedAt) {
+        recordAuditLog({
+          userId: user._id,
+          userEmail: cleanEmail,
+          userName: user.name,
+          action: "login_fail",
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+          details: { reason: "Account is deleted" },
+        });
+        return res.status(403).json({ message: "This account has been deleted. Please contact support." });
+      }
+
+      if (user.isBlocked) {
+        recordAuditLog({
+          userId: user._id,
+          userEmail: cleanEmail,
+          userName: user.name,
+          action: "login_fail",
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+          details: { reason: "Account is suspended/blocked" },
+        });
+        return res.status(403).json({ message: "This account has been suspended/blocked. Please contact support." });
+      }
+
+      // Check account lockout
+      if (user.lockUntil && user.lockUntil > new Date()) {
+        const minutesLeft = Math.ceil((user.lockUntil.getTime() - Date.now()) / 60000);
+        recordAuditLog({
+          userId: user._id,
+          userEmail: cleanEmail,
+          userName: user.name,
+          action: "login_fail",
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+          details: { reason: "Account temporarily locked", minutesLeft },
+        });
+        return res.status(403).json({
+          message: `Account is temporarily locked due to multiple failed login attempts. Please try again in ${minutesLeft} minute(s).`,
+        });
+      }
+
+      const match = await bcrypt.compare(password, user.password);
+      if (!match) {
+        user.loginAttempts = (user.loginAttempts || 0) + 1;
+        if (user.loginAttempts >= 5) {
+          user.lockUntil = new Date(Date.now() + 15 * 60 * 1000); // 15 min lockout
+        }
+        await user.save();
+        recordAuditLog({
+          userId: user._id,
+          userEmail: cleanEmail,
+          userName: user.name,
+          action: "login_fail",
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+          details: { reason: "Password mismatch", attempts: user.loginAttempts },
+        });
+        return res.status(401).json({ message: "Invalid email or password." });
+      }
+
+      // Admin auto-promotion and verification
+      const isAdminEmail = ADMIN_EMAILS.includes(cleanEmail);
+      if (isAdminEmail) {
+        user.role = "admin";
+        user.emailVerified = true;
+        user.isEmailVerified = true;
+      }
+
+      // Password matches: check email verification for non-admins
+      if (!isAdminEmail && !user.emailVerified && !user.isEmailVerified) {
+        let otpResult = { otp: "", emailDelivered: true, emailNotice: "" };
+        try {
+          otpResult = await generateAndSendOtp(user, "login_unverified");
+        } catch (sendErr) {
+          otpResult = {
+            otp: "",
+            emailDelivered: false,
+            emailNotice: sendErr.message || "Failed to send email",
+          };
+        }
+
+        return res.status(403).json({
+          requiresVerification: true,
+          email: cleanEmail,
+          message: otpResult.emailDelivered
+            ? "Please verify your email before logging in. A 6-digit verification code has been sent to your email."
+            : `Please verify your email before logging in. (Email delivery error: ${otpResult.emailNotice})`,
+        });
+      }
+
+      // Verified: reset lockout
+      user.loginAttempts = 0;
+      user.lockUntil = null;
+      user.loginCount = (user.loginCount || 0) + 1;
+      user.lastLoginAt = new Date();
+      user.lastActiveAt = new Date();
+
+      const accessToken = signAccessToken(user);
+      const refreshToken = signRefreshToken(user);
+
+      user.refreshTokenHash = hashToken(refreshToken);
       await user.save();
+
+      setAuthCookies(res, accessToken, refreshToken);
+
       recordAuditLog({
         userId: user._id,
         userEmail: cleanEmail,
         userName: user.name,
-        action: "login_fail",
+        action: "login_success",
         ip: req.ip,
         userAgent: req.headers["user-agent"],
-        details: { reason: "Password mismatch", attempts: user.loginAttempts },
       });
-      return res.status(401).json({ message: "Invalid email or password." });
-    }
 
-    // Admin auto-promotion and verification
-    const isAdminEmail = ADMIN_EMAILS.includes(cleanEmail);
-    if (isAdminEmail) {
-      user.role = "admin";
-      user.emailVerified = true;
-      user.isEmailVerified = true;
-    }
-
-    // Password matches: check email verification for non-admins
-    if (!isAdminEmail && !user.emailVerified && !user.isEmailVerified) {
-      let otpResult = { otp: "", emailDelivered: true, emailNotice: "" };
-      try {
-        otpResult = await generateAndSendOtp(user, "login_unverified");
-      } catch (sendErr) {
-        otpResult = {
-          otp: "",
-          emailDelivered: false,
-          emailNotice: sendErr.message || "Failed to send email",
-        };
-      }
-
-      return res.status(403).json({
-        requiresVerification: true,
-        email: cleanEmail,
-        message: otpResult.emailDelivered
-          ? "Please verify your email before logging in. A 6-digit verification code has been sent to your email."
-          : `Please verify your email before logging in. (Email delivery error: ${otpResult.emailNotice})`,
-      });
-    }
-
-    // Verified: reset lockout
-    user.loginAttempts = 0;
-    user.lockUntil = null;
-    user.loginCount = (user.loginCount || 0) + 1;
-    user.lastLoginAt = new Date();
-    user.lastActiveAt = new Date();
-
-    const accessToken = signAccessToken(user);
-    const refreshToken = signRefreshToken(user);
-
-    user.refreshTokenHash = hashToken(refreshToken);
-    await user.save();
-
-    setAuthCookies(res, accessToken, refreshToken);
-
-    recordAuditLog({
-      userId: user._id,
-      userEmail: cleanEmail,
-      userName: user.name,
-      action: "login_success",
-      ip: req.ip,
-      userAgent: req.headers["user-agent"],
-    });
-
-    res.json({
-      success: true,
-      token: accessToken,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      user: {
+      res.json({
+        success: true,
+        token: accessToken,
         name: user.name,
         email: user.email,
         role: user.role,
-        studentId: user.studentId,
-        enrolledCourse: user.enrolledCourse,
-      },
-    });
-  } catch (err) {
-    console.error("Login error:", err);
-    res.status(500).json({ message: "Server error during login." });
-  }
-});
+        user: {
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          studentId: user.studentId,
+          enrolledCourse: user.enrolledCourse,
+        },
+      });
+    } catch (err) {
+      console.error("Login error:", err);
+      res.status(500).json({ message: "Server error during login." });
+    }
+  });
 
 // Refresh Token Handler
 app.post(["/api/auth/refresh", "/api/refresh"], async (req, res) => {
@@ -1388,7 +1311,7 @@ app.get(["/api/auth/forgot-password", "/api/forgot-password"], (req, res) => {
   });
 });
 
-// Forgot Password Handler - Generates 6-digit OTP and emails to user via Resend API
+// Forgot Password Handler - Generates 6-digit OTP and emails to user via Brevo API
 app.post(["/api/auth/forgot-password", "/api/forgot-password"], forgotPasswordRateLimiter, async (req, res) => {
   try {
     const parseResult = forgotPasswordSchema.safeParse(req.body);
@@ -1477,6 +1400,10 @@ app.post(["/api/auth/forgot-password", "/api/forgot-password"], forgotPasswordRa
       emailDelivered = mailResult.success;
       if (!mailResult.success) {
         emailNotice = mailResult.error || "Could not deliver email.";
+        console.error(`[Email Service Notice] Could not deliver password reset email to ${cleanEmail}:`, emailNotice);
+        console.log(`\n=================================================`);
+        console.log(`🔑 [PASSWORD RESET OTP] For ${cleanEmail}: ${otp}`);
+        console.log(`=================================================\n`);
       }
     } catch (emailErr) {
       emailDelivered = false;
@@ -1786,7 +1713,7 @@ app.post(["/api/auth/verify-email/request", "/api/verify-email/request"], async 
           to: email,
           subject: "Verify your email - Rightway Skill Builder",
           html: `<p>Please verify your email: <a href="${verifyUrl}">${verifyUrl}</a></p>`,
-        }).catch((e) => console.error("[Nodemailer Error] Verification link email failed:", e.message));
+        }).catch((e) => console.error("[Brevo Error] Verification link email failed:", e.message));
       }
     }
     res.json({
@@ -2763,18 +2690,62 @@ app.get("/api/admin/students/export", requireAuth, requireAdmin, async (req, res
 });
 
 // Public - Contact / Enquiry submission
-app.post("/api/admin/enquiries/public", async (req, res) => {
-  try {
-    const { name, email, phone, course, message } = req.body;
-    if (!name || !email) {
-      return res.status(400).json({ message: "Name and email are required." });
+app.post(
+  ["/api/admin/enquiries/public", "/admin/enquiries/public", "/api/enquiries/public", "/enquiries/public", "/api/contact", "/contact"],
+  async (req, res) => {
+    try {
+      const { name, email, phone, course, message } = req.body;
+      if (!name || !email) {
+        return res.status(400).json({ message: "Name and email are required." });
+      }
+      const enquiry = await Enquiry.create({ name, email, phone, course, message });
+
+      // Send email notification to CONTACT_TO_EMAIL via Brevo
+      const contactRecipient =
+        (process.env.CONTACT_TO_EMAIL || "").trim() ||
+        (process.env.ADMIN_EMAILS || "").split(",")[0].trim() ||
+        "jdguru7777@gmail.com";
+
+      if (contactRecipient) {
+        const contactHtml = `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 12px; background-color: #ffffff;">
+            <div style="text-align: center; margin-bottom: 20px;">
+              <h2 style="margin: 0; color: #111827; font-size: 22px; font-weight: 800;">
+                Rightway <span style="color: #dc2626;">Skill Builder</span>
+              </h2>
+              <p style="color: #6b7280; font-size: 13px; margin: 4px 0 0;">New Contact Form / Course Inquiry</p>
+            </div>
+            <p style="color: #4b5563; font-size: 14px; line-height: 1.6;">
+              A new student inquiry has been submitted:
+            </p>
+            <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
+              <tr><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #6b7280; width: 110px;"><strong>Name:</strong></td><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #111827;">${name}</td></tr>
+              <tr><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #6b7280;"><strong>Email:</strong></td><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #111827;"><a href="mailto:${email}">${email}</a></td></tr>
+              <tr><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #6b7280;"><strong>Phone:</strong></td><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #111827;">${phone || "N/A"}</td></tr>
+              <tr><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #6b7280;"><strong>Course:</strong></td><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #111827;">${course || "General Course Inquiry"}</td></tr>
+              <tr><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #6b7280; vertical-align: top;"><strong>Message:</strong></td><td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #111827;">${message || "No message provided."}</td></tr>
+            </table>
+            <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;" />
+            <p style="color: #6b7280; font-size: 12px; margin: 0; text-align: center;">
+              Rightway Skill Builder Security & Notification Team
+            </p>
+          </div>
+        `;
+
+        sendMail({
+          to: contactRecipient,
+          subject: `New Inquiry from ${name} - Rightway Skill Builder`,
+          html: contactHtml,
+          text: `New inquiry from ${name} (${email}, Phone: ${phone || "N/A"}, Course: ${course || "General"}): ${message || "No message"}`,
+        }).catch((err) => console.error("[Brevo Error] Contact enquiry email failed:", err.message));
+      }
+
+      res.status(201).json({ success: true, enquiry });
+    } catch (err) {
+      res.status(500).json({ message: "Failed to submit enquiry." });
     }
-    const enquiry = await Enquiry.create({ name, email, phone, course, message });
-    res.status(201).json({ success: true, enquiry });
-  } catch (err) {
-    res.status(500).json({ message: "Failed to submit enquiry." });
   }
-});
+);
 
 /* =========================================================
    VIDEO STREAMING & STATIC SPA FILES
