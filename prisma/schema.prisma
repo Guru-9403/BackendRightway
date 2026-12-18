@@ -12,6 +12,8 @@ model User {
   id                             String    @id @default(uuid())
   name                           String
   email                          String    @unique
+  phone                          String?
+  address                        String?
   password                       String?
   role                           String    @default("student")
   studentId                      String?   @unique
@@ -62,6 +64,10 @@ model User {
   // Relationships
   auditLogs                      AuditLog[] @relation("UserAuditLogs")
   adminAuditLogs                 AuditLog[] @relation("AdminAuditLogs")
+  emiEnrollments                 EmiEnrollment[]
+  emiNotifications               EmiNotification[]
+  emiCertificates                EmiCertificate[]
+  emiAttendances                 EmiAttendance[]
 
   @@index([email])
   @@index([studentId])
@@ -111,4 +117,168 @@ model Enquiry {
   @@index([status])
   @@index([createdAt(sort: Desc)])
   @@map("enquiries")
+}
+
+// =========================================================
+// EMI INSTITUTE MODULE MODELS (Additive)
+// =========================================================
+
+enum EmiEnrollmentStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+enum EmiInstallmentStatus {
+  PENDING
+  PAID
+  OVERDUE
+}
+
+enum EmiPaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  CANCELLED
+}
+
+enum EmiPaymentMode {
+  MANUAL
+  AUTOPAY
+}
+
+enum EmiStudyMode {
+  ONLINE
+  OFFLINE
+}
+
+model EmiCourse {
+  id             String          @id @default(uuid())
+  name           String
+  description    String?
+  category       String          @default("COURSE") // COURSE or IT_SOLUTION
+  totalFee       Decimal         @db.Decimal(10, 2)
+  durationMonths Int
+  emiMonths      Int
+  active         Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+
+  enrollments    EmiEnrollment[]
+
+  @@map("emi_courses")
+}
+
+model EmiEnrollment {
+  id              String              @id @default(uuid())
+  userId          String
+  courseId        String
+  status          EmiEnrollmentStatus @default(ACTIVE)
+  paymentMode     EmiPaymentMode      @default(MANUAL)
+  studyMode       EmiStudyMode        @default(ONLINE)
+  progressPercent Int                 @default(0)
+  projectsDone    Int                 @default(0)
+  startDate       DateTime            @default(now())
+  endDate         DateTime
+  createdAt       DateTime            @default(now())
+
+  user            User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  course          EmiCourse           @relation(fields: [courseId], references: [id])
+  installments    EmiInstallment[]
+  mandate         EmiMandate?
+
+  @@unique([userId, courseId])
+  @@map("emi_enrollments")
+}
+
+model EmiInstallment {
+  id           String               @id @default(uuid())
+  enrollmentId String
+  sequence     Int
+  amount       Decimal              @db.Decimal(10, 2)
+  dueDate      DateTime
+  status       EmiInstallmentStatus @default(PENDING)
+  paidAt       DateTime?
+
+  enrollment   EmiEnrollment        @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  payments     EmiPayment[]
+
+  @@unique([enrollmentId, sequence])
+  @@map("emi_installments")
+}
+
+model EmiPayment {
+  id               String           @id @default(uuid())
+  installmentId    String
+  amount           Decimal          @db.Decimal(10, 2)
+  mode             EmiPaymentMode
+  status           EmiPaymentStatus @default(PENDING)
+  gatewayOrderId   String?
+  gatewayPaymentId String?          @unique
+  receiptNo        String?          @unique
+  createdAt        DateTime         @default(now())
+
+  installment      EmiInstallment   @relation(fields: [installmentId], references: [id], onDelete: Cascade)
+
+  @@map("emi_payments")
+}
+
+model EmiMandate {
+  id               String        @id @default(uuid())
+  enrollmentId     String        @unique
+  gatewayMandateId String?       @unique
+  status           String        @default("PENDING") // PENDING, ACTIVE, CANCELLED
+  createdAt        DateTime      @default(now())
+
+  enrollment       EmiEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+
+  @@map("emi_mandates")
+}
+
+model EmiNotification {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String
+  body      String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("emi_notifications")
+}
+
+model EmiCertificate {
+  id       String   @id @default(uuid())
+  userId   String
+  title    String
+  fileUrl  String?
+  issuedAt DateTime @default(now())
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("emi_certificates")
+}
+
+model InstituteInfo {
+  id          Int     @id @default(1)
+  name        String
+  description String?
+  history     String?
+
+  @@map("institute_info")
+}
+
+model EmiAttendance {
+  id        String       @id @default(uuid())
+  userId    String
+  date      String       // YYYY-MM-DD
+  studyMode EmiStudyMode @default(OFFLINE)
+  note      String?
+  createdAt DateTime     @default(now())
+
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, date])
+  @@index([userId, date])
+  @@map("emi_attendance")
 }

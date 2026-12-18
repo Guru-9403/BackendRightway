@@ -108,9 +108,20 @@ const { prisma, User, AuditLog, Enquiry } = require("./prismaModels");
 let isDbConnected = false;
 prisma
   .$connect()
-  .then(() => {
+  .then(async () => {
+    // Warmup query: Prime the Supabase PostgreSQL connection pool to eliminate WAN cold latency
+    await prisma.$queryRaw`SELECT 1 as warmup`;
     isDbConnected = true;
-    console.log("Connected to Supabase PostgreSQL successfully via Prisma.");
+    console.log("Connected to Supabase PostgreSQL successfully via Prisma (Connection pool warmed up).");
+
+    // Periodic keep-alive ping every 4 minutes to prevent idle connection drop / cold reconnects
+    setInterval(async () => {
+      try {
+        await prisma.$queryRaw`SELECT 1 as ping`;
+      } catch (pingErr) {
+        console.warn("[Prisma Keep-Alive] Ping warning:", pingErr.message);
+      }
+    }, 4 * 60 * 1000).unref();
   })
   .catch((err) => {
     isDbConnected = false;
@@ -1332,7 +1343,11 @@ app.post(["/api/auth/forgot-password", "/api/forgot-password"], forgotPasswordRa
     });
 
     if (!user || user.deletedAt) {
-      return res.status(404).json({ message: "No registered account found with this email." });
+      // OWASP ASVS: Defend against user account enumeration by returning uniform generic response
+      return res.json({
+        success: true,
+        message: "If an account is associated with this email, a 6-digit verification code has been sent.",
+      });
     }
 
     if (user.isBlocked) {
@@ -1452,7 +1467,7 @@ app.post(["/api/auth/verify-reset-otp", "/api/verify-reset-otp"], async (req, re
     }
 
     if (user.deletedAt) {
-      return res.status(404).json({ message: "No registered account found with this email." });
+      return res.status(400).json({ message: "Invalid email or verification code." });
     }
 
     if (user.isBlocked) {
@@ -1849,6 +1864,8 @@ app.get(["/api/auth/me", "/api/me", "/auth/me"], requireAuth, (req, res) => {
     _id: req.user._id,
     name: req.user.name,
     email: req.user.email,
+    phone: req.user.phone || "",
+    address: req.user.address || "",
     role: req.user.role,
     studentId: req.user.studentId || "RSB001",
     enrolledCourse: req.user.enrolledCourse || "Full Stack Web Development",
@@ -2883,6 +2900,10 @@ app.get("/", (req, res) => {
   });
 });
 
+// Register EMI Institute Module routes (Courses, Enrollments, EMI Schedules, Payments, Notifications)
+const { registerEmiRoutes } = require("./emiRoutes");
+registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAuditLog });
+
 // Dedicated 404 handler for unknown API routes (never return HTML index.html for API calls)
 app.all(["/api", "/api/*"], (req, res) => {
   res.status(404).json({ message: `API endpoint not found: ${req.method} ${req.originalUrl}` });
@@ -2919,9 +2940,9 @@ app.use((err, req, res, next) => {
     return next(err);
   }
   const statusCode = err.status || err.statusCode || 500;
+  // Security Hygiene: Never expose raw file system call stacks in HTTP responses
   res.status(statusCode).json({
     message: err.message || "An unexpected internal server error occurred.",
-    ...(isProd ? {} : { stack: err.stack }),
   });
 });
 
