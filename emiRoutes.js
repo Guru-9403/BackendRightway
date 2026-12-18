@@ -693,23 +693,45 @@ function registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAudit
     }
   });
 
+  app.get("/api/upi-config", (req, res) => {
+    res.json({
+      upiId: (process.env.UPI_ID || "guruprasath.k1212@ybl").trim(),
+      payeeName: (process.env.UPI_PAYEE_NAME || "Rightway Institute").trim(),
+    });
+  });
+
   app.get("/api/enrollments/mine", requireAuth, async (req, res) => {
     try {
       const rows = await prisma.emiEnrollment.findMany({
         where: { userId: req.user._id },
-        include: { course: true, installments: { orderBy: { sequence: "asc" } } },
+        include: {
+          course: true,
+          installments: {
+            orderBy: { sequence: "asc" },
+            include: {
+              payments: {
+                orderBy: { createdAt: "desc" },
+                take: 3,
+              },
+            },
+          },
+        },
         orderBy: { createdAt: "desc" },
       });
       res.json(
-        rows.map((e) => ({
-          ...e,
-          emi: {
-            startDate: e.startDate,
-            endDate: e.endDate,
-            paid: e.installments.filter((i) => i.status === "PAID").length,
-            pending: e.installments.filter((i) => i.status !== "PAID").length,
-          },
-        }))
+        rows.map((e) => {
+          const paidCount = e.installments.filter((i) => i.status === "PAID").length;
+          return {
+            ...e,
+            unlocked: paidCount > 0,
+            emi: {
+              startDate: e.startDate,
+              endDate: e.endDate,
+              paid: paidCount,
+              pending: e.installments.filter((i) => i.status !== "PAID").length,
+            },
+          };
+        })
       );
     } catch (err) {
       res.status(500).json({ message: "Failed to load enrollments." });
@@ -814,7 +836,7 @@ function registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAudit
 
   app.post("/api/payments/initiate", requireAuth, async (req, res) => {
     try {
-      const { installmentId } = req.body || {};
+      const { installmentId, utrNumber, upiApp } = req.body || {};
       if (!installmentId) return res.status(400).json({ message: "installmentId is required." });
 
       const inst = await prisma.emiInstallment.findUnique({
@@ -825,14 +847,52 @@ function registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAudit
       if (inst.enrollment.userId !== req.user._id) return res.status(403).json({ message: "Forbidden." });
       if (inst.status === "PAID") return res.status(400).json({ message: "Already paid." });
 
-      const payment = await prisma.emiPayment.create({
-        data: {
-          installmentId: inst.id,
-          amount: inst.amount,
-          mode: "MANUAL",
-          gatewayOrderId: `order_${crypto.randomUUID()}`,
-        },
+      let cleanUtr = null;
+      if (utrNumber !== undefined && utrNumber !== null && String(utrNumber).trim() !== "") {
+        cleanUtr = String(utrNumber).trim().toUpperCase();
+        if (!/^[A-Z0-9]{6,35}$/.test(cleanUtr)) {
+          return res.status(400).json({ message: "Please enter a valid 12-digit UPI Ref / UTR number." });
+        }
+        const duplicateUtr = await prisma.emiPayment.findFirst({
+          where: { gatewayPaymentId: cleanUtr },
+        });
+        if (duplicateUtr && duplicateUtr.installmentId !== inst.id) {
+          return res.status(400).json({ message: "This UPI Ref / UTR number has already been submitted." });
+        }
+      }
+
+      const cleanApp = String(upiApp || "UPI")
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, "") || "UPI";
+      const orderRef = cleanUtr
+        ? `UPI_${cleanApp}_${crypto.randomUUID().slice(0, 8).toUpperCase()}`
+        : `order_${crypto.randomUUID()}`;
+
+      // Reuse an existing unverified PENDING payment for this installment if the student submits/updates UTR
+      const existingPending = await prisma.emiPayment.findFirst({
+        where: { installmentId: inst.id, status: "PENDING" },
+        orderBy: { createdAt: "desc" },
       });
+
+      const payment = existingPending
+        ? await prisma.emiPayment.update({
+            where: { id: existingPending.id },
+            data: {
+              gatewayOrderId: orderRef,
+              ...(cleanUtr ? { gatewayPaymentId: cleanUtr } : {}),
+            },
+          })
+        : await prisma.emiPayment.create({
+            data: {
+              installmentId: inst.id,
+              amount: inst.amount,
+              mode: "MANUAL",
+              gatewayOrderId: orderRef,
+              ...(cleanUtr ? { gatewayPaymentId: cleanUtr } : {}),
+            },
+          });
+
       res.status(201).json(payment);
     } catch (err) {
       console.error("[EMI] Initiate payment error:", err);
@@ -960,11 +1020,36 @@ function registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAudit
 
   app.post(["/api/payments/:id/verify", "/api/emi/payments/:id/verify"], requireAuth, requireAdmin, async (req, res) => {
     try {
-      const existing = await prisma.emiPayment.findUnique({ where: { id: req.params.id } });
+      const existing = await prisma.emiPayment.findUnique({
+        where: { id: req.params.id },
+        include: {
+          installment: {
+            include: {
+              enrollment: { include: { course: true } },
+            },
+          },
+        },
+      });
       if (!existing) return res.status(404).json({ message: "Payment not found." });
       if (existing.status === "SUCCESS") return res.json(existing);
 
       const done = await markPaymentSuccess(existing.id);
+
+      const enrollment = existing.installment?.enrollment;
+      if (enrollment?.userId) {
+        const courseName = enrollment.course?.name || "your course";
+        const seq = existing.installment?.sequence ?? 1;
+        const utrText = existing.gatewayPaymentId ? ` (UTR: ${existing.gatewayPaymentId})` : "";
+        await prisma.emiNotification
+          .create({
+            data: {
+              userId: enrollment.userId,
+              title: "Payment Verified · Course Unlocked",
+              body: `Your ₹${Number(existing.amount).toLocaleString("en-IN")} payment${utrText} for ${courseName} (EMI ${seq}) is verified. Your course is now unlocked!`,
+            },
+          })
+          .catch(() => {});
+      }
 
       recordAuditLog({
         adminId: req.user._id,
