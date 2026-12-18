@@ -307,7 +307,17 @@ function registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAudit
     if (!course) return course;
     const hit = WEBSITE_COURSE_INDEX.get(String(course.name || "").trim().toLowerCase());
     if (!hit) {
-      return { ...course, isWebsiteCourse: false };
+      const months = Number(course.durationMonths || 1);
+      return {
+        ...course,
+        courseCategory: course.category === "IT_SOLUTION" ? "IT Solution" : "Rightway Course",
+        durationLabel: `${months} ${months === 1 ? "Month" : "Months"}`,
+        level: "All Levels",
+        topics: [],
+        tools: "",
+        levelsCount: 15,
+        isWebsiteCourse: false,
+      };
     }
     const { spec } = hit;
     return {
@@ -349,18 +359,16 @@ function registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAudit
       }
     }
 
-    // Deactivate non-website seed courses (e.g. Fullstack Course) if they have no enrollments
-    const allCourses = await prisma.emiCourse.findMany({
+    // Deactivate legacy Fullstack Course seed only if unused (keep all custom admin-added courses active)
+    const legacyFullstack = await prisma.emiCourse.findFirst({
+      where: { name: "Fullstack Course", active: true },
       include: { _count: { select: { enrollments: true } } },
     });
-    for (const c of allCourses) {
-      const isWebsite = WEBSITE_COURSE_INDEX.has(c.name.trim().toLowerCase());
-      if (!isWebsite && c.active && c._count.enrollments === 0) {
-        await prisma.emiCourse.update({
-          where: { id: c.id },
-          data: { active: false },
-        });
-      }
+    if (legacyFullstack && legacyFullstack._count.enrollments === 0) {
+      await prisma.emiCourse.update({
+        where: { id: legacyFullstack.id },
+        data: { active: false },
+      });
     }
 
     const existing = await prisma.emiCourse.findMany({ select: { id: true, name: true, description: true } });
@@ -514,8 +522,13 @@ function registerEmiRoutes({ app, prisma, requireAuth, requireAdmin, recordAudit
       });
       const enriched = courses
         .map(enrichCourseWithWebsiteDetails)
-        .filter((c) => c.isWebsiteCourse)
         .sort((a, b) => {
+          // Show newly added custom admin courses first (newest first), then website catalog in order
+          if (!a.isWebsiteCourse && b.isWebsiteCourse) return -1;
+          if (a.isWebsiteCourse && !b.isWebsiteCourse) return 1;
+          if (!a.isWebsiteCourse && !b.isWebsiteCourse) {
+            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          }
           const idxA = WEBSITE_COURSE_INDEX.get(a.name.trim().toLowerCase())?.index ?? 999;
           const idxB = WEBSITE_COURSE_INDEX.get(b.name.trim().toLowerCase())?.index ?? 999;
           return idxA - idxB;
